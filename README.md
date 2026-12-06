@@ -16,7 +16,7 @@ Planned but not currently supported features:
 - Header parameters including trailers
 
 ## net/http integration
-Create net/http clients that sign requests and/or verifies repsonses.
+Create net/http clients that sign requests and/or verifies responses.
 ```go
 	params := httpsig.SigningOptions{
 		PrivateKey: nil, // Fill in your private key
