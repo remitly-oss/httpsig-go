@@ -1,7 +1,10 @@
 package httpsig_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -233,4 +236,81 @@ func TransformMeta(md types.MetadataProvider) map[string]any {
 	out[string(httpsig.MetaKeyID)] = metaVal(md.KeyID)
 	out[string(httpsig.MetaTag)] = metaVal(md.Tag)
 	return out
+}
+
+type trackedBody struct {
+	io.Reader
+	read bool
+}
+
+func (b *trackedBody) Read(p []byte) (int, error) {
+	b.read = true
+	return b.Reader.Read(p)
+}
+
+func (b *trackedBody) Close() error { return nil }
+
+// TestVerifyReadsBodyAfterSignature ensures the body is only read to check the Content-Digest once the signature is
+// verified, so a request with a bogus signature can't make the verifier buffer its body.
+func TestVerifyReadsBodyAfterSignature(t *testing.T) {
+	edKey := key.KeySpec{
+		KeyID:  "test-key-ed",
+		Algo:   types.Algo_ED25519,
+		PubKey: keyutil.MustReadPublicKeyFile("testdata/test-key-ed25519.pub"),
+	}
+	signer, err := httpsig.NewSigner(httpsig.SigningProfile{
+		Algorithm: types.Algo_ED25519,
+		Fields:    httpsig.DefaultRequiredFields,
+		Metadata:  []httpsig.Metadata{httpsig.MetaCreated, httpsig.MetaKeyID},
+		Label:     "tst",
+	}, httpsig.SigningKey{
+		Key:       keyutil.MustReadPrivateKeyFile("testdata/test-key-ed25519.key"),
+		MetaKeyID: "test-key-ed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSig := fmt.Sprintf("tst=:%s:", base64.StdEncoding.EncodeToString(make([]byte, 64)))
+
+	testcases := []struct {
+		Name         string
+		Keys         map[string]key.KeySpec
+		Signature    string
+		Body         string
+		ExpectedErr  bool
+		ExpectedRead bool
+	}{
+		{Name: "Valid", Keys: map[string]key.KeySpec{"test-key-ed": edKey}, ExpectedRead: true},
+		{Name: "BadDigest", Keys: map[string]key.KeySpec{"test-key-ed": edKey}, Body: `{"hello": "there"}`, ExpectedErr: true, ExpectedRead: true},
+		{Name: "BadSignature", Keys: map[string]key.KeySpec{"test-key-ed": edKey}, Signature: badSig, ExpectedErr: true},
+		{Name: "UnknownKey", Keys: map[string]key.KeySpec{}, ExpectedErr: true},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.Name, func(t *testing.T) {
+			req := sigtest.ReadRequest(t, "request1.txt")
+			if err := signer.Sign(req); err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.Body != "" {
+				body = []byte(tc.Body)
+			}
+			tracked := &trackedBody{Reader: bytes.NewReader(body)}
+			req.Body = tracked
+			if tc.Signature != "" {
+				req.Header.Set("Signature", tc.Signature)
+			}
+
+			_, err = httpsig.Verify(req, keyman.NewKeyFetchInMemory(tc.Keys), createVerifyProfile("tst"))
+			if tc.ExpectedErr != (err != nil) {
+				t.Fatalf("Expected error: %t, got: %v", tc.ExpectedErr, err)
+			}
+			if tracked.read != tc.ExpectedRead {
+				t.Errorf("Expected body read: %t, got: %t", tc.ExpectedRead, tracked.read)
+			}
+		})
+	}
 }
