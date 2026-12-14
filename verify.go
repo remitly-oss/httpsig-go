@@ -152,23 +152,6 @@ func (ver *Verifier) VerifyResponse(resp *http.Response) (VerifyResult, error) {
 func (ver *Verifier) verify(hrr httpMessage) (VerifyResult, error) {
 	vr := VerifyResult{}
 
-	/* calculate content digest if needed */
-	if hrr.Headers().Get("Content-Digest") != "" {
-		digestAlgo, expectedDigest, err := getSupportedDigestFromHeader(hrr.Headers().Values("Content-Digest"))
-		if err != nil {
-			return vr, err
-		}
-
-		di, err := digestBody(digestAlgo, hrr.Body())
-		if err != nil {
-			return vr, err
-		}
-		hrr.SetBody(di.NewBody)
-		if !bytes.Equal(expectedDigest, di.Digest) {
-			return vr, newError(ErrNoSigWrongDigest, "Digest does not match")
-		}
-	}
-
 	/* parse and extract the signature */
 	sigsfv, err := parseSignaturesFromRequest(hrr.Headers(), false)
 	if err != nil {
@@ -201,6 +184,25 @@ func (ver *Verifier) verify(hrr httpMessage) (VerifyResult, error) {
 
 	if err := ver.profile.validate(sig, ks.Algo, ks); err != nil {
 		return vr, err
+	}
+
+	/* check the content digest, which the signature covers, only once the signature is verified */
+	// Reading the body to calculate the digest buffers all of it in memory, so doing it before the signature is verified
+	// would let unauthenticated requests make the server buffer bodies of any size.
+	if hrr.Headers().Get("Content-Digest") != "" {
+		digestAlgo, expectedDigest, err := getSupportedDigestFromHeader(hrr.Headers().Values("Content-Digest"))
+		if err != nil {
+			return vr, err
+		}
+
+		di, err := digestBody(digestAlgo, hrr.Body())
+		if err != nil {
+			return vr, err
+		}
+		hrr.SetBody(di.NewBody)
+		if !bytes.Equal(expectedDigest, di.Digest) {
+			return vr, newError(ErrNoSigWrongDigest, "Digest does not match")
+		}
 	}
 
 	return VerifyResult{
